@@ -15,6 +15,16 @@ if(CXXTEST_FOUND)
 		CXXTEST_ADD_TEST( ${testname} "${testname}.cc" "${CMAKE_CURRENT_SOURCE_DIR}/${testssourcefile}" )
 		# Make sure YourLib is linked to each app
 		target_link_libraries( ${testname} gphoto2pp ${LIBS} )
+		if (testname STREQUAL "GPPortWrapper_Capabilities")
+			if (GPHOTO2PP_HAVE_PORT_USB_SET_SYS_DEVICE)
+				target_compile_definitions (${testname} PRIVATE
+					GPHOTO2PP_HAVE_PORT_USB_SET_SYS_DEVICE)
+			endif ()
+			if (GPHOTO2PP_HAVE_PORT_USB_GET_SYS_DEVICE)
+				target_compile_definitions (${testname} PRIVATE
+					GPHOTO2PP_HAVE_PORT_USB_GET_SYS_DEVICE)
+			endif ()
+		endif ()
 		if (testname STREQUAL "Helpers_LibraryVersion" AND
 			GPHOTO2PP_HAVE_PORT_INIT_LOCALEDIR)
 			target_compile_definitions (${testname} PRIVATE

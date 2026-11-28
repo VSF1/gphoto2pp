@@ -465,14 +465,26 @@ namespace gphoto2pp
 			throw exceptions::ArgumentException(
 				"USB system device descriptor must be -1 or nonnegative");
 		}
+#ifdef GPHOTO2PP_HAVE_PORT_USB_SET_SYS_DEVICE
 		gphoto2pp::checkResponse(
 			gphoto2::gp_port_usb_set_sys_device(fd),
 			"gp_port_usb_set_sys_device");
+#else
+		throw exceptions::InvalidLinkedVersionException(
+			"Setting the USB system device requires "
+			"libgphoto2_port with gp_port_usb_set_sys_device");
+#endif
 	}
 
 	int GPPortWrapper::getUSBSystemDevice()
 	{
+#ifdef GPHOTO2PP_HAVE_PORT_USB_GET_SYS_DEVICE
 		return gphoto2::gp_port_usb_get_sys_device();
+#else
+		throw exceptions::InvalidLinkedVersionException(
+			"Getting the USB system device requires "
+			"libgphoto2_port with gp_port_usb_get_sys_device");
+#endif
 	}
 
 	void GPPortWrapper::clearUSBHalt(int endpoint)

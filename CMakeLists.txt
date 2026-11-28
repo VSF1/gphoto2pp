@@ -96,6 +96,12 @@ check_cxx_symbol_exists (gp_message_codeset
 check_cxx_symbol_exists (gp_port_init_localedir
 	"gphoto2/gphoto2-port-info-list.h"
 	GPHOTO2PP_HAVE_PORT_INIT_LOCALEDIR)
+check_cxx_symbol_exists (gp_port_usb_set_sys_device
+	"gphoto2/gphoto2-port.h"
+	GPHOTO2PP_HAVE_PORT_USB_SET_SYS_DEVICE)
+check_cxx_symbol_exists (gp_port_usb_get_sys_device
+	"gphoto2/gphoto2-port.h"
+	GPHOTO2PP_HAVE_PORT_USB_GET_SYS_DEVICE)
 cmake_pop_check_state ()
 if (GPHOTO2PP_HAVE_CAMERA_LIST_CONFIG)
 	target_compile_definitions (gphoto2pp PRIVATE GPHOTO2PP_HAVE_CAMERA_LIST_CONFIG)
@@ -126,6 +132,14 @@ if (GPHOTO2PP_HAVE_MESSAGE_CODESET)
 endif ()
 if (GPHOTO2PP_HAVE_PORT_INIT_LOCALEDIR)
 	target_compile_definitions (gphoto2pp PRIVATE GPHOTO2PP_HAVE_PORT_INIT_LOCALEDIR)
+endif ()
+if (GPHOTO2PP_HAVE_PORT_USB_SET_SYS_DEVICE)
+	target_compile_definitions (gphoto2pp PRIVATE
+		GPHOTO2PP_HAVE_PORT_USB_SET_SYS_DEVICE)
+endif ()
+if (GPHOTO2PP_HAVE_PORT_USB_GET_SYS_DEVICE)
+	target_compile_definitions (gphoto2pp PRIVATE
+		GPHOTO2PP_HAVE_PORT_USB_GET_SYS_DEVICE)
 endif ()
 
 include_directories ("include")
