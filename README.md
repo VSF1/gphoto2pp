@@ -213,9 +213,15 @@ binary pointers through C++ types and reports libgphoto2_port errors as
 exceptions. Port support is driver- and port-type-dependent; synthetic tests
 do not verify physical serial or USB hardware.
 `setError()` and `getError()` expose libgphoto2_port's port error text.
-USB system-device selection, halt clearing, and seek operations are available
-for low-level port users. These APIs require an opened/configured port and
-must be used only with port types that support them.
+USB system-device selection is process-wide. CMake checks the installed headers
+and libraries for `gp_port_usb_set_sys_device` and
+`gp_port_usb_get_sys_device` independently. Calling an unavailable method
+throws `InvalidLinkedVersionException`; an older libgphoto2_port still builds
+without these optional functions. The setter accepts a descriptor or `-1` to
+clear it and rejects values below `-1`. Synthetic tests cover both available
+and unavailable builds; physical descriptor handoff remains unverified.
+Halt clearing and seek operations require an opened/configured port and must
+be used only with port types that support them.
 USB discovery and standard, interface and class control transfers are also
 available. Their data buffers are owned by C++ vectors and physical USB support
 remains unverified.

@@ -150,14 +150,18 @@ extern "C" int gp_port_flush(GPPort *, int) {
     return port_result;
 }
 
+#ifdef GPHOTO2PP_HAVE_PORT_USB_SET_SYS_DEVICE
 extern "C" int gp_port_usb_set_sys_device(int fd) {
     usb_sys_device = fd;
     return GP_OK;
 }
+#endif
 
+#ifdef GPHOTO2PP_HAVE_PORT_USB_GET_SYS_DEVICE
 extern "C" int gp_port_usb_get_sys_device() {
     return usb_sys_device;
 }
+#endif
 
 extern "C" int gp_port_usb_clear_halt(GPPort *, int endpoint) {
     ++clear_halt_calls;
@@ -421,10 +425,35 @@ public:
         port.flush(gphoto2pp::PortFlushDirection::Both);
     }
 
-    void testUsbSystemDeviceClearHaltAndSeek() {
+    void testUsbSystemDevice() {
+        TS_ASSERT_THROWS(
+            gphoto2pp::GPPortWrapper::setUSBSystemDevice(-2),
+            const gphoto2pp::exceptions::ArgumentException &);
+#ifdef GPHOTO2PP_HAVE_PORT_USB_SET_SYS_DEVICE
         gphoto2pp::GPPortWrapper::setUSBSystemDevice(42);
+        TS_ASSERT_EQUALS(usb_sys_device, 42);
+        gphoto2pp::GPPortWrapper::setUSBSystemDevice(-1);
+        TS_ASSERT_EQUALS(usb_sys_device, -1);
+#else
+        TS_ASSERT_THROWS(
+            gphoto2pp::GPPortWrapper::setUSBSystemDevice(42),
+            const gphoto2pp::exceptions::InvalidLinkedVersionException &);
+        TS_ASSERT_EQUALS(usb_sys_device, -1);
+#endif
+#ifdef GPHOTO2PP_HAVE_PORT_USB_GET_SYS_DEVICE
+        TS_ASSERT_EQUALS(
+            gphoto2pp::GPPortWrapper::getUSBSystemDevice(), -1);
+        usb_sys_device = 42;
         TS_ASSERT_EQUALS(
             gphoto2pp::GPPortWrapper::getUSBSystemDevice(), 42);
+#else
+        TS_ASSERT_THROWS(
+            gphoto2pp::GPPortWrapper::getUSBSystemDevice(),
+            const gphoto2pp::exceptions::InvalidLinkedVersionException &);
+#endif
+    }
+
+    void testClearHaltAndSeek() {
         gphoto2pp::GPPortWrapper port;
         port.clearUSBHalt(0x81);
         TS_ASSERT_EQUALS(clear_halt_calls, 1);

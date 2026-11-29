@@ -121,7 +121,21 @@ namespace gphoto2pp
 		void setError(std::string const & text);
 		std::string getError() const;
 
+		/// @brief Set the process-wide USB system-device descriptor.
+		///
+		/// @param[in] fd Descriptor, or -1 to clear it.
+		///
+		/// @throws exceptions::ArgumentException If fd is less than -1.
+		///
+		/// @throws exceptions::InvalidLinkedVersionException If the linked
+		/// libgphoto2_port does not provide gp_port_usb_set_sys_device.
 		static void setUSBSystemDevice(int fd);
+		/// @brief Read the process-wide USB system-device descriptor.
+		///
+		/// @return The descriptor, or -1 when none is set.
+		///
+		/// @throws exceptions::InvalidLinkedVersionException If the linked
+		/// libgphoto2_port does not provide gp_port_usb_get_sys_device.
 		static int getUSBSystemDevice();
 		void clearUSBHalt(int endpoint);
 		void seek(int offset, PortSeekWhence whence);
