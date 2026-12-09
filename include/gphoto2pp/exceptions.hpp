@@ -26,6 +26,7 @@
 #define EXCEPTIONS_HPP
 
 #include <stdexcept>
+#include <system_error>
 
 namespace gphoto2pp
 {
@@ -57,6 +58,13 @@ namespace gphoto2pp
 			{
 				return m_resultCode;
 			}
+
+			/**
+			 * \brief Returns the raw result in the gphoto2pp error category.
+			 * \return The captured result code, without mapping it to std::errc.
+			 * \note The contextual diagnostic remains available through what().
+			 */
+			std::error_code error_code() const noexcept;
 
 			/**
 			 * \brief Checks whether the failure indicates unsupported functionality.
