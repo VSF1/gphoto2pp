@@ -771,7 +771,8 @@ namespace gphoto2pp
 	{
 		FILE_LOG(logINFO) << "~CameraWrapper Destructor";
 
-		stopListeningForEvents();
+		// The listener captures this, so lifetime paths must wait without a bound.
+		waitForListenerStop(nullptr);
 
 		if(m_camera != nullptr)
 		{
@@ -864,7 +865,7 @@ namespace gphoto2pp
 		m_listenForEvents = other.m_listenForEvents.load();
 		
 		// We cannot transfer the thread atomics over, so we have to stop listening in the previous class and start in the next one.
-		other.stopListeningForEvents();
+		other.waitForListenerStop(nullptr);
 		
 		m_cameraEvents = std::move(other.m_cameraEvents);
 		
@@ -885,7 +886,7 @@ namespace gphoto2pp
 		if(this != &other)
 		{
 			// Stops current objects listening for events (it might not be, but better safe than sorry)
-			stopListeningForEvents();
+			waitForListenerStop(nullptr);
 			
 			// Release current objects resource
 			if(m_camera != nullptr)
@@ -911,7 +912,7 @@ namespace gphoto2pp
 			m_listenForEvents = other.m_listenForEvents.load();
 			
 			// We cannot transfer the thread atomics over, so we have to stop listening in the previous class and start in the next one.
-			other.stopListeningForEvents();
+			other.waitForListenerStop(nullptr);
 			
 			m_cameraEvents = std::move(other.m_cameraEvents);
 			
@@ -1652,23 +1653,43 @@ namespace gphoto2pp
 		return m_cameraEvents.registerObserver(event, std::move(func));
 	}
 	
-	void CameraWrapper::stopListeningForEvents()
+	bool CameraWrapper::waitForListenerStop(
+		std::chrono::milliseconds const *timeout)
 	{
 		std::lock_guard<std::mutex> lock{m_eventListenerMutex};
 		m_listenForEvents = false;
-		if(m_listenForEventSignalFuture.valid())
-		{
-			FILE_LOG(logDEBUG) << "listener is running, we will signal it to stop";
-			
-			// TODO probably make this a wait_for with a timeout, so we cannot freeze anything...
-			m_listenForEventSignalFuture.wait();
-			m_listenForEventSignalFuture = std::future<bool>{};
-			
-			FILE_LOG(logDEBUG) << "listener just stopped";
-		}
-		else
+		if(!m_listenForEventSignalFuture.valid())
 		{
 			FILE_LOG(logDEBUG) << "listener is already stopped";
+			return true;
+		}
+
+		FILE_LOG(logDEBUG) << "listener is running, we will signal it to stop";
+		if(timeout != nullptr &&
+			m_listenForEventSignalFuture.wait_for(*timeout) != std::future_status::ready)
+		{
+			// The future stays valid so the thread remains tracked and a later stop can retry.
+			FILE_LOG(logERROR) << "listener did not stop within the timeout";
+			return false;
+		}
+		m_listenForEventSignalFuture.wait();
+		m_listenForEventSignalFuture = std::future<bool>{};
+
+		FILE_LOG(logDEBUG) << "listener just stopped";
+		return true;
+	}
+
+	bool CameraWrapper::stopListeningForEvents(std::chrono::milliseconds timeout)
+	{
+		return waitForListenerStop(&timeout);
+	}
+
+	void CameraWrapper::stopListeningForEvents()
+	{
+		if(!stopListeningForEvents(s_defaultListenerStopTimeout))
+		{
+			throw exceptions::CameraWrapperException(
+				"Event listener did not stop within the timeout");
 		}
 	}
 	
