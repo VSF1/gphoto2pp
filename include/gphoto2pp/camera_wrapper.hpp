@@ -35,6 +35,7 @@
 #include <string>
 #include <iosfwd>
 #include <cstdint>
+#include <chrono>
 #include <future>
 #include <mutex>
 #include <memory>
@@ -566,15 +567,24 @@ namespace gphoto2pp
 		bool startListeningForEvents();
 		
 		/**
-		 * \brief Signals the thread to stop listening.
-		 * If there is no thread, it leaves the method immediately, if there is
-         * a thread running, it is a blocking call which will not return until
-         * the thread exits, including thread-local cleanup. Do not call it
-         * from an event callback on the listener thread.
+		 * \brief Signals the listener to stop and waits up to \p timeout.
+		 * Returns true if no listener exists or it stopped, including its
+		 * thread-local cleanup. Returns false on timeout; the listener stays
+		 * tracked, so the call can be repeated. Do not call it from an event
+		 * callback on the listener thread.
+		 */
+		bool stopListeningForEvents(std::chrono::milliseconds timeout);
+
+		/**
+		 * \brief Stops the listener, waiting up to 10 seconds.
+		 * \throws exceptions::CameraWrapperException if the listener did not
+		 * stop in time; it stays tracked and the call can be repeated.
 		 */
 		void stopListeningForEvents();
 		
 	private:
+		static constexpr std::chrono::milliseconds s_defaultListenerStopTimeout{10000};
+		bool waitForListenerStop(std::chrono::milliseconds const *timeout);
 		std::unique_ptr<CameraWidgetWrapper> wrapConfigWidget(
 			gphoto2::_CameraWidget *widget) const;
 
