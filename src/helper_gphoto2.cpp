@@ -58,6 +58,7 @@ namespace gphoto2
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -65,6 +66,26 @@ namespace gphoto2pp
 {
 	namespace
 	{
+		class gphoto2pp_error_category final : public std::error_category
+		{
+		public:
+			const char *name() const noexcept override
+			{
+				return "gphoto2pp";
+			}
+
+			std::string message(int value) const override
+			{
+				return "gphoto2pp result code " + std::to_string(value);
+			}
+		};
+
+		const std::error_category &result_error_category() noexcept
+		{
+			static const gphoto2pp_error_category category;
+			return category;
+		}
+
 		constexpr std::size_t maxSettingFieldLength = 255;
 
 		struct SettingCallbacksState
@@ -237,6 +258,11 @@ namespace gphoto2pp
 				return GP_ERROR;
 			}
 		}
+	}
+
+	std::error_code exceptions::gphoto2_exception::error_code() const noexcept
+	{
+		return std::error_code(m_resultCode, result_error_category());
 	}
 
 	bool exceptions::gphoto2_exception::isNotSupported() const
