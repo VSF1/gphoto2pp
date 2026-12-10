@@ -38,6 +38,7 @@
 #include <chrono>
 #include <future>
 #include <mutex>
+#include <thread>
 #include <memory>
 #include <vector>
 #include <functional>
@@ -84,6 +85,7 @@ namespace gphoto2pp
 	namespace detail
 	{
 		struct CameraTimeoutCallbackState;
+		struct EventListenerCore;
 	}
 
 	class CameraWrapper
@@ -572,6 +574,10 @@ namespace gphoto2pp
 		 * thread-local cleanup. Returns false on timeout; the listener stays
 		 * tracked, so the call can be repeated. Do not call it from an event
 		 * callback on the listener thread.
+		 * Destroying or move-assigning over a wrapper waits up to 10 seconds for
+		 * a running listener, then detaches it; the detached listener finishes
+		 * releasing its camera references once its blocked call returns. A
+		 * callback that is still blocked must keep everything it uses alive.
 		 */
 		bool stopListeningForEvents(std::chrono::milliseconds timeout);
 
@@ -584,7 +590,12 @@ namespace gphoto2pp
 		
 	private:
 		static constexpr std::chrono::milliseconds s_defaultListenerStopTimeout{10000};
-		bool waitForListenerStop(std::chrono::milliseconds const *timeout);
+		static constexpr std::chrono::milliseconds s_lifetimeListenerStopTimeout{10000};
+		bool waitForListenerStop(std::chrono::milliseconds timeout);
+		/// Stops the listener for destruction or move assignment. Returns false
+		/// if the listener did not stop in time and was detached; it then owns
+		/// releasing the camera.
+		bool retireEventListener();
 		std::unique_ptr<CameraWidgetWrapper> wrapConfigWidget(
 			gphoto2::_CameraWidget *widget) const;
 
@@ -613,13 +624,10 @@ namespace gphoto2pp
 		std::string m_model;
 		std::string m_port;
 		
-		observer::SubjectEvent<CameraEventTypeWrapper, void(const CameraFilePathWrapper&, const std::string&)> m_cameraEvents;
-		
-		std::atomic<bool> m_listenForEvents;
-		std::future<bool> m_listenForEventSignalFuture;
+		// Shared with the listener thread so the thread can outlive this object.
+		std::shared_ptr<detail::EventListenerCore> m_core;
+		std::thread m_listenerThread;
 		std::mutex m_eventListenerMutex;
-		
-		mutable std::mutex m_cameraIOMutex;
 	};
 
 }

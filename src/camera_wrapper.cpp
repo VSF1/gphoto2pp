@@ -679,6 +679,132 @@ namespace gphoto2pp
 		static_cast<int>(CameraStorageAccessType::ReadOnlyWithDelete) == gphoto2::GP_STORAGEINFO_AC_READONLY_WITH_DELETE,
 		"Storage enum values must match libgphoto2");
 
+	namespace detail
+	{
+		/// State shared between a CameraWrapper and its event-listener thread.
+		/// The thread never touches the wrapper, so a stuck listener can outlive it.
+		struct EventListenerCore
+		{
+			std::atomic<bool> listen{false};
+			std::timed_mutex io;
+			observer::SubjectEvent<CameraEventTypeWrapper, void(const CameraFilePathWrapper&, const std::string&)> events;
+			std::mutex stateMutex;
+			std::condition_variable stateChanged;
+			bool running = false;
+			bool retired = false;
+			bool exitCameraOnFinish = false;
+		};
+	}
+
+	namespace
+	{
+		void dispatchCameraEvent(detail::EventListenerCore &core,
+			gphoto2::CameraEventType eventType, void *eventData)
+		{
+			switch(eventType)
+			{
+				case gphoto2::GP_EVENT_UNKNOWN:
+				{
+					if(eventData)
+					{
+						// Unknown event, but it has data
+						core.events(static_cast<CameraEventTypeWrapper>(eventType), CameraFilePathWrapper{"",""}, std::string((char*)eventData));
+						break;
+					}
+					// Unknown event without data, so we let it trickle through
+				}
+				case gphoto2::GP_EVENT_TIMEOUT:
+				case gphoto2::GP_EVENT_CAPTURE_COMPLETE:
+				{
+					core.events(static_cast<CameraEventTypeWrapper>(eventType), CameraFilePathWrapper{"",""}, std::string("No Event Data Returned"));
+					break;
+				}
+				case gphoto2::GP_EVENT_FILE_ADDED:
+				case gphoto2::GP_EVENT_FOLDER_ADDED:
+				case gphoto2::GP_EVENT_FILE_CHANGED:
+				{
+					gphoto2::CameraFilePath* cameraFilePath = (gphoto2::CameraFilePath*)eventData;
+					core.events(static_cast<CameraEventTypeWrapper>(eventType), CameraFilePathWrapper{cameraFilePath->name, cameraFilePath->folder}, std::string(""));
+					break;
+				}
+				default:
+				{
+					FILE_LOG(logWARN) << "Un-recognized EventType Fired: '" << eventType << "'";
+					break;
+				}
+			}
+		}
+
+		/// Listener thread body. Owns one camera and one context reference.
+		void runEventListener(std::shared_ptr<detail::EventListenerCore> core,
+			std::shared_ptr<detail::CameraTimeoutCallbackState> timeoutState,
+			gphoto2::_Camera *camera, gphoto2::GPContext *context)
+		{
+			FILE_LOG(logINFO) << "Starting to listen for camera events";
+			try
+			{
+				while(core->listen == true)
+				{
+					gphoto2::CameraEventType eventType;
+					void* eventData = nullptr;
+
+					try
+					{
+						std::lock_guard<std::timed_mutex> lock{core->io};
+						gphoto2pp::checkResponse(gphoto2::gp_camera_wait_for_event(camera, 400, &eventType, &eventData, context),"gp_camera_wait_for_event");
+					}
+					catch (...)
+					{
+						core->listen = false;
+						FILE_LOG(logCRITICAL) << "An Exception was thrown when waiting for camera events. The Camera possibly lost connection with the computer";
+						break;
+					}
+
+					std::unique_ptr<void, decltype(&std::free)> ownedEventData(
+						eventData, &std::free);
+
+					FILE_LOG(logINFO) << "EventType Received: '" << static_cast<int>(eventType) << "'";
+					dispatchCameraEvent(*core, eventType, eventData);
+				}
+			}
+			catch (...)
+			{
+				core->listen = false;
+				FILE_LOG(logERROR) << "An event callback threw; the listener stopped";
+			}
+			FILE_LOG(logINFO) << "Stopped to listen for camera events";
+
+			bool exitCamera = false;
+			{
+				std::unique_lock<std::mutex> state{core->stateMutex};
+				if(!core->retired)
+				{
+					gphoto2::gp_camera_unref(camera);
+					gphoto2::gp_context_unref(context);
+					core->running = false;
+					core->stateChanged.notify_all();
+					return;
+				}
+				exitCamera = core->exitCameraOnFinish;
+			}
+
+			// The wrapper is gone: finish releasing the camera on its behalf.
+			if(exitCamera)
+			{
+				std::lock_guard<std::timed_mutex> lock{core->io};
+				gphoto2pp::checkResponseSilent(
+					gphoto2::gp_camera_exit(camera, context), "gp_camera_exit");
+			}
+			if(timeoutState)
+			{
+				timeoutState->deactivate();
+				gphoto2::gp_camera_set_timeout_funcs(camera, nullptr, nullptr, nullptr);
+			}
+			gphoto2::gp_camera_unref(camera);
+			gphoto2::gp_context_unref(context);
+		}
+	}
+
 	CameraWrapper::CameraWrapper(std::string const & model,
 		std::string const & port)
 		: CameraWrapper(model, port, CameraTimeoutCallbacks{})
@@ -693,7 +819,7 @@ namespace gphoto2pp
 		, m_timeoutState{makeTimeoutCallbackState(timeoutCallbacks)}
 		, m_model{model}
 		, m_port{port}
-		, m_listenForEvents{false}
+		, m_core{std::make_shared<detail::EventListenerCore>()}
 	{
 		FILE_LOG(logINFO) << "CameraWrapper Constructor - model[" << m_model.c_str() << "], port[" << m_port.c_str() << "]";
 
@@ -736,7 +862,7 @@ namespace gphoto2pp
 		, m_timeoutState{makeTimeoutCallbackState(timeoutCallbacks)}
 		, m_model{}
 		, m_port{}
-		, m_listenForEvents{false}
+		, m_core{std::make_shared<detail::EventListenerCore>()}
 	{
 		FILE_LOG(logINFO) << "CameraWrapper Constructor";
 
@@ -771,19 +897,23 @@ namespace gphoto2pp
 	{
 		FILE_LOG(logINFO) << "~CameraWrapper Destructor";
 
-		// The listener captures this, so lifetime paths must wait without a bound.
-		waitForListenerStop(nullptr);
+		// A listener that does not stop in time is detached. It owns its own
+		// camera and context references and releases the camera itself.
+		const bool listenerStopped = retireEventListener();
 
 		if(m_camera != nullptr)
 		{
 			FILE_LOG(logINFO) << "CameraWrapper exit";
-			if (m_cameraInitialized)
+			if (listenerStopped)
 			{
-				gphoto2pp::checkResponseSilent(
-					gphoto2::gp_camera_exit(m_camera, m_context.getPtr()),
-					"gp_camera_exit");
+				if (m_cameraInitialized)
+				{
+					gphoto2pp::checkResponseSilent(
+						gphoto2::gp_camera_exit(m_camera, m_context.getPtr()),
+						"gp_camera_exit");
+				}
+				clearTimeoutCallbacks();
 			}
-			clearTimeoutCallbacks();
 			gphoto2pp::checkResponse(gphoto2::gp_camera_unref(m_camera),"gp_camera_unref");
 			m_camera = nullptr;
 			m_cameraInitialized = false;
@@ -810,7 +940,7 @@ namespace gphoto2pp
 				"Camera wrapper is not initialized");
 		}
 
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		if (m_timeoutState &&
 			m_timeoutState->hasActiveTimers())
 		{
@@ -858,23 +988,14 @@ namespace gphoto2pp
 		, m_cameraInitialized{other.m_cameraInitialized}
 		, m_model{std::move(other.m_model)}
 		, m_port{std::move(other.m_port)}
-		, m_listenForEvents{other.m_listenForEvents.load()}
+		, m_core{std::move(other.m_core)}
+		, m_listenerThread{std::move(other.m_listenerThread)}
 	{
 		FILE_LOG(logINFO) << "CameraWrapper move Constructor";
-		
-		m_listenForEvents = other.m_listenForEvents.load();
-		
-		// We cannot transfer the thread atomics over, so we have to stop listening in the previous class and start in the next one.
-		other.waitForListenerStop(nullptr);
-		
-		m_cameraEvents = std::move(other.m_cameraEvents);
-		
-		// If the other CameraWrapper was listening to events, then we start listening to events here.
-		if(m_listenForEvents)
-		{
-			startListeningForEvents();
-		}
-		
+
+		// The listener owns shared state and its own camera references, so it
+		// keeps running under the new owner.
+		other.m_core = std::make_shared<detail::EventListenerCore>();
 		other.m_camera = nullptr;
 		other.m_cameraInitialized = false;
 	}
@@ -885,19 +1006,21 @@ namespace gphoto2pp
 		
 		if(this != &other)
 		{
-			// Stops current objects listening for events (it might not be, but better safe than sorry)
-			waitForListenerStop(nullptr);
+			const bool listenerStopped = retireEventListener();
 			
 			// Release current objects resource
 			if(m_camera != nullptr)
 			{
-				if (m_cameraInitialized)
+				if (listenerStopped)
 				{
-					gphoto2pp::checkResponseSilent(
-						gphoto2::gp_camera_exit(m_camera, m_context.getPtr()),
-						"gp_camera_exit");
+					if (m_cameraInitialized)
+					{
+						gphoto2pp::checkResponseSilent(
+							gphoto2::gp_camera_exit(m_camera, m_context.getPtr()),
+							"gp_camera_exit");
+					}
+					clearTimeoutCallbacks();
 				}
-				clearTimeoutCallbacks();
 				gphoto2pp::checkResponse(gphoto2::gp_camera_unref(m_camera),"gp_camera_unref");
 			}
 			
@@ -908,20 +1031,10 @@ namespace gphoto2pp
 			m_cameraInitialized = other.m_cameraInitialized;
 			m_model = std::move(other.m_model);
 			m_port = std::move(other.m_port);
+			m_core = std::move(other.m_core);
+			m_listenerThread = std::move(other.m_listenerThread);
 			
-			m_listenForEvents = other.m_listenForEvents.load();
-			
-			// We cannot transfer the thread atomics over, so we have to stop listening in the previous class and start in the next one.
-			other.waitForListenerStop(nullptr);
-			
-			m_cameraEvents = std::move(other.m_cameraEvents);
-			
-			// If the other CameraWrapper was listening to events, then we start listening to events here.
-			if(m_listenForEvents)
-			{
-				startListeningForEvents();
-			}
-			
+			other.m_core = std::make_shared<detail::EventListenerCore>();
 			// Unreference the other objects resource, so it's destructor doesn't unreference it
 			other.m_camera = nullptr;
 			other.m_cameraInitialized = false;
@@ -946,7 +1059,7 @@ namespace gphoto2pp
 			throw exceptions::CameraWrapperException(
 				"Camera wrapper is not initialized");
 		}
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2::GPPortInfo portInfo = nullptr;
 		gphoto2pp::checkResponse(
 			gphoto2::gp_camera_get_port_info(m_camera, &portInfo),
@@ -1016,7 +1129,7 @@ namespace gphoto2pp
 			gphoto2pp::checkResponse(
 				gphoto2::gp_port_info_list_append(list, portInfo),
 				"gp_port_info_list_append");
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(
 				gphoto2::gp_camera_set_port_info(m_camera, portInfo),
 				"gp_camera_set_port_info");
@@ -1036,7 +1149,7 @@ namespace gphoto2pp
 
 	int CameraWrapper::getPortSpeed() const
 	{
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		const int speed = gphoto2::gp_camera_get_port_speed(m_camera);
 		gphoto2pp::checkResponse(speed, "gp_camera_get_port_speed");
 		return speed;
@@ -1044,7 +1157,7 @@ namespace gphoto2pp
 
 	void CameraWrapper::setPortSpeed(int speed)
 	{
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(
 			gphoto2::gp_camera_set_port_speed(m_camera, speed),
 			"gp_camera_set_port_speed");
@@ -1057,7 +1170,7 @@ namespace gphoto2pp
 			throw exceptions::CameraWrapperException(
 				"Camera wrapper is not initialized");
 		}
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2::CameraAbilities source{};
 		gphoto2pp::checkResponse(
 			gphoto2::gp_camera_get_abilities(m_camera, &source),
@@ -1075,7 +1188,7 @@ namespace gphoto2pp
 		}
 		const gphoto2::CameraAbilities source =
 			snapshotToCameraAbilities(abilities);
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(
 			gphoto2::gp_camera_set_abilities(m_camera, source),
 			"gp_camera_set_abilities");
@@ -1094,7 +1207,7 @@ namespace gphoto2pp
 				"Camera is not initialized");
 		}
 		stopListeningForEvents();
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(
 			gphoto2::gp_camera_exit(m_camera, m_context.getPtr()),
 			"gp_camera_exit");
@@ -1197,7 +1310,7 @@ namespace gphoto2pp
 		gphoto2::CameraText text{};
 		
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_get_summary(m_camera, &text, m_context.getPtr()),"gp_camera_get_summary");
 		}
 		
@@ -1209,7 +1322,7 @@ namespace gphoto2pp
 		gphoto2::CameraText text{};
 
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(
 				gphoto2::gp_camera_get_manual(m_camera, &text, m_context.getPtr()),
 				"gp_camera_get_manual");
@@ -1223,7 +1336,7 @@ namespace gphoto2pp
 		gphoto2::CameraText text{};
 
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(
 				gphoto2::gp_camera_get_about(m_camera, &text, m_context.getPtr()),
 				"gp_camera_get_about");
@@ -1237,7 +1350,7 @@ namespace gphoto2pp
 		CameraFileWrapper cameraFile;
 		
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_capture_preview(m_camera, cameraFile.getPtr(), m_context.getPtr()),"gp_camera_capture_preview");
 		}
 		
@@ -1251,7 +1364,7 @@ namespace gphoto2pp
 		// TODO, canon capture needs to enable the toggle widget "capture" with a value of 1, or 0 for off. I will need too get my hands on a canon and implement this.
 		
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_capture(m_camera, static_cast<gphoto2::CameraCaptureType>(captureType),  &cameraFilePath, m_context.getPtr()),"gp_camera_capture");
 		}
 		
@@ -1265,7 +1378,7 @@ namespace gphoto2pp
 #ifdef GPHOTO_LESS_25
 		throw exceptions::InvalidLinkedVersionException("You are using a version of gphoto2 that doesn't support this command. Please link to gphoto 2.5 or greater");
 #else	
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(gphoto2::gp_camera_trigger_capture(m_camera, m_context.getPtr()),"gp_camera_trigger_capture");
 #endif
 	}
@@ -1276,7 +1389,7 @@ namespace gphoto2pp
 		gphoto2::CameraWidget* cameraWidget = nullptr;
 		
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_get_config(m_camera, &cameraWidget, m_context.getPtr()),"gp_camera_get_config");
 		}
 		
@@ -1326,7 +1439,7 @@ namespace gphoto2pp
 #else
 		CameraListWrapper list;
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(
 				gphoto2::gp_camera_list_config(m_camera, list.getPtr(), m_context.getPtr()),
 				"gp_camera_list_config");
@@ -1357,7 +1470,7 @@ namespace gphoto2pp
 		gphoto2::_CameraWidget *raw = nullptr;
 		int result;
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			result = gphoto2::gp_camera_get_single_config(
 				m_camera, name.c_str(), &raw, m_context.getPtr());
 		}
@@ -1398,7 +1511,7 @@ namespace gphoto2pp
 		}
 
 		const auto type = widget.getType();
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2::_CameraWidget *raw = nullptr;
 		const int result = gphoto2::gp_camera_get_single_config(
 			m_camera, name.c_str(), &raw, m_context.getPtr());
@@ -1437,7 +1550,7 @@ namespace gphoto2pp
 				"Camera wrapper is not initialized");
 		}
 
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2::_CameraWidget *rawRoot = nullptr;
 		const int result = gphoto2::gp_camera_get_config(
 			m_camera, &rawRoot, m_context.getPtr());
@@ -1489,7 +1602,7 @@ namespace gphoto2pp
 		auto rootWidget = cameraWidget.getRoot();
 		
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_set_config(m_camera, rootWidget.getPtr(), m_context.getPtr()),"gp_camera_set_config"); // we can use cameraWidget->m_cameraWidget because this is a friend class of the camera_widget_wrapper
 		}
 	}
@@ -1500,7 +1613,7 @@ namespace gphoto2pp
 		int count = 0;
 		int result;
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			result = gphoto2::gp_camera_get_storageinfo(
 				m_camera, &raw, &count, m_context.getPtr());
 		}
@@ -1562,86 +1675,50 @@ namespace gphoto2pp
 	bool CameraWrapper::startListeningForEvents()
 	{
 		std::lock_guard<std::mutex> lock{m_eventListenerMutex};
-		if(m_listenForEventSignalFuture.valid() &&
-			m_listenForEventSignalFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+		if(m_listenerThread.joinable())
 		{
-			FILE_LOG(logWARN1) << "Already listening to events";
-			return true;
-		}
-		m_listenForEventSignalFuture = std::future<bool>{};
-		
-		// Set to true so our thread loop will repeat until set back
-		m_listenForEvents = true;
-					
-		auto event_task = [this](){
-			FILE_LOG(logINFO) << "Starting to listen for camera events";
-			
-			while(m_listenForEvents == true)
+			bool running = false;
 			{
-				gphoto2::CameraEventType eventType;
-				void* eventData = nullptr;
-				
-				try
-				{
-					std::lock_guard<std::mutex> lock{m_cameraIOMutex};
-					gphoto2pp::checkResponse(gphoto2::gp_camera_wait_for_event(m_camera, 400, &eventType, &eventData, m_context.getPtr()),"gp_camera_wait_for_event");
-				}
-				catch (...)
-				{
-					m_listenForEvents = false;
-					FILE_LOG(logCRITICAL) << "An Exception was thrown when waiting for camera events. The Camera possibly lost connection with the computer";					
-					return false;
-				}
-
-				std::unique_ptr<void, decltype(&std::free)> ownedEventData(
-					eventData, &std::free);
-				
-				FILE_LOG(logINFO) << "EventType Received: '" << static_cast<int>(eventType) << "'";
-				
-				switch(eventType)
-				{
-					case gphoto2::GP_EVENT_UNKNOWN:
-					{
-						if(eventData)
-						{
-							// Unknown event, but it has data
-							m_cameraEvents(static_cast<CameraEventTypeWrapper>(eventType), CameraFilePathWrapper{"",""}, std::string((char*)eventData));
-							break; // Break out of case
-						}
-						// Unknown event without data, so we let it trickle through
-					}
-					case gphoto2::GP_EVENT_TIMEOUT:
-					case gphoto2::GP_EVENT_CAPTURE_COMPLETE:
-					{
-						m_cameraEvents(static_cast<CameraEventTypeWrapper>(eventType), CameraFilePathWrapper{"",""}, std::string("No Event Data Returned"));
-						break;
-					}
-					case gphoto2::GP_EVENT_FILE_ADDED:
-					case gphoto2::GP_EVENT_FOLDER_ADDED:
-					case gphoto2::GP_EVENT_FILE_CHANGED:
-					{
-						gphoto2::CameraFilePath* cameraFilePath = (gphoto2::CameraFilePath*)eventData;
-						m_cameraEvents(static_cast<CameraEventTypeWrapper>(eventType), CameraFilePathWrapper{cameraFilePath->name, cameraFilePath->folder}, std::string(""));
-						break;
-					}
-					default:
-					{
-						FILE_LOG(logWARN) << "Un-recognized EventType Fired: '" << eventType << "'";
-						break;
-					}
-				}
+				std::lock_guard<std::mutex> state{m_core->stateMutex};
+				running = m_core->running;
 			}
-			FILE_LOG(logINFO) << "Stopped to listen for camera events";
-			return true;
-		};
+			if(running)
+			{
+				FILE_LOG(logWARN1) << "Already listening to events";
+				return true;
+			}
+			m_listenerThread.join();
+		}
+
+		// Set to true so our thread loop will repeat until set back
+		m_core->listen = true;
+		auto core = m_core;
+		auto timeoutState = m_timeoutState;
+		auto *camera = m_camera;
+		auto *context = m_context.getPtr();
+		gphoto2::gp_camera_ref(camera);
+		gphoto2::gp_context_ref(context);
+		{
+			std::lock_guard<std::mutex> state{core->stateMutex};
+			core->running = true;
+			core->retired = false;
+		}
 		try
 		{
-			m_listenForEventSignalFuture =
-				std::async(std::launch::async, std::move(event_task));
+			m_listenerThread = std::thread{
+				[core, timeoutState, camera, context]() mutable {
+					runEventListener(std::move(core), std::move(timeoutState), camera, context);
+				}};
 		}
 		catch (...)
 		{
-			m_listenForEvents = false;
+			{
+				std::lock_guard<std::mutex> state{core->stateMutex};
+				core->running = false;
+			}
+			core->listen = false;
+			gphoto2::gp_camera_unref(camera);
+			gphoto2::gp_context_unref(context);
 			throw;
 		}
 
@@ -1650,38 +1727,66 @@ namespace gphoto2pp
 	
 	observer::Registration CameraWrapper::subscribeToCameraEvent(CameraEventTypeWrapper const & event, std::function<void(const CameraFilePathWrapper&, const std::string&)> func)
 	{
-		return m_cameraEvents.registerObserver(event, std::move(func));
+		return m_core->events.registerObserver(event, std::move(func));
 	}
 	
 	bool CameraWrapper::waitForListenerStop(
-		std::chrono::milliseconds const *timeout)
+		std::chrono::milliseconds timeout)
 	{
 		std::lock_guard<std::mutex> lock{m_eventListenerMutex};
-		m_listenForEvents = false;
-		if(!m_listenForEventSignalFuture.valid())
+		m_core->listen = false;
+		if(!m_listenerThread.joinable())
 		{
 			FILE_LOG(logDEBUG) << "listener is already stopped";
 			return true;
 		}
 
 		FILE_LOG(logDEBUG) << "listener is running, we will signal it to stop";
-		if(timeout != nullptr &&
-			m_listenForEventSignalFuture.wait_for(*timeout) != std::future_status::ready)
 		{
-			// The future stays valid so the thread remains tracked and a later stop can retry.
-			FILE_LOG(logERROR) << "listener did not stop within the timeout";
-			return false;
+			std::unique_lock<std::mutex> state{m_core->stateMutex};
+			if(!m_core->stateChanged.wait_for(state, timeout,
+				[this] { return !m_core->running; }))
+			{
+				// The thread stays tracked so a later stop can retry.
+				FILE_LOG(logERROR) << "listener did not stop within the timeout";
+				return false;
+			}
 		}
-		m_listenForEventSignalFuture.wait();
-		m_listenForEventSignalFuture = std::future<bool>{};
+		m_listenerThread.join();
 
 		FILE_LOG(logDEBUG) << "listener just stopped";
 		return true;
 	}
 
+	bool CameraWrapper::retireEventListener()
+	{
+		std::lock_guard<std::mutex> lock{m_eventListenerMutex};
+		m_core->listen = false;
+		if(!m_listenerThread.joinable())
+		{
+			return true;
+		}
+		{
+			std::unique_lock<std::mutex> state{m_core->stateMutex};
+			if(m_core->stateChanged.wait_for(state, s_lifetimeListenerStopTimeout,
+				[this] { return !m_core->running; }))
+			{
+				state.unlock();
+				m_listenerThread.join();
+				return true;
+			}
+			// Decided under the same lock the thread uses when it finishes.
+			m_core->retired = true;
+			m_core->exitCameraOnFinish = m_cameraInitialized;
+		}
+		FILE_LOG(logERROR) << "listener did not stop; detaching it to finish releasing the camera";
+		m_listenerThread.detach();
+		return false;
+	}
+
 	bool CameraWrapper::stopListeningForEvents(std::chrono::milliseconds timeout)
 	{
-		return waitForListenerStop(&timeout);
+		return waitForListenerStop(timeout);
 	}
 
 	void CameraWrapper::stopListeningForEvents()
@@ -1698,7 +1803,7 @@ namespace gphoto2pp
 		CameraListWrapper cameraList;
 		
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_folder_list_files(m_camera, folder.c_str(), cameraList.getPtr(), m_context.getPtr()),"gp_camera_folder_list_files");
 		}
 		
@@ -1710,7 +1815,7 @@ namespace gphoto2pp
 		CameraListWrapper cameraList;
 		
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_folder_list_folders(m_camera, folder.c_str(), cameraList.getPtr(), m_context.getPtr()),"gp_camera_folder_list_folders");
 		}
 		
@@ -1719,13 +1824,13 @@ namespace gphoto2pp
 	
 	void CameraWrapper::folderDeleteAll(std::string const & folder)
 	{
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(gphoto2::gp_camera_folder_delete_all(m_camera, folder.c_str(), m_context.getPtr()),"gp_camera_folder_delete_all");
 	}
 	
 	void CameraWrapper::folderPutFile(std::string const & folder, std::string const & fileName, CameraFileTypeWrapper const & fileType, CameraFileWrapper cameraFile)
 	{
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 #ifdef GPHOTO_LESS_25
 		gphoto2pp::checkResponse(gphoto2::gp_camera_folder_put_file(m_camera, folder.c_str(), cameraFile.getPtr(), m_context.getPtr()),"gp_camera_folder_put_file");
 #else
@@ -1735,13 +1840,13 @@ namespace gphoto2pp
 	
 	void CameraWrapper::folderMakeDir(std::string const & folder, std::string const & name)
 	{
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(gphoto2::gp_camera_folder_make_dir(m_camera, folder.c_str(), name.c_str(), m_context.getPtr()),"gp_camera_folder_make_dir");
 	}
 	
 	void CameraWrapper::folderRemoveDir(std::string const & folder, std::string const & name)
 	{
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(gphoto2::gp_camera_folder_remove_dir(m_camera, folder.c_str(), name.c_str(), m_context.getPtr()),"gp_camera_folder_remove_dir");
 	}
 	
@@ -1750,7 +1855,7 @@ namespace gphoto2pp
 		CameraFileWrapper cameraFileWrapper;
 		
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_file_get(m_camera, folder.c_str(), fileName.c_str(), static_cast<gphoto2::CameraFileType>(fileType), cameraFileWrapper.getPtr(), m_context.getPtr()),"gp_camera_file_get");
 		}
 		
@@ -1783,7 +1888,7 @@ namespace gphoto2pp
 
 		std::uint64_t bytesRead = size;
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_file_read(
 				m_camera, folder.c_str(), fileName.c_str(),
 				static_cast<gphoto2::CameraFileType>(fileType), offset,
@@ -1812,7 +1917,7 @@ namespace gphoto2pp
 
 		gphoto2::CameraFileInfo raw{};
 		{
-			std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+			std::lock_guard<std::timed_mutex> lock{m_core->io};
 			gphoto2pp::checkResponse(gphoto2::gp_camera_file_get_info(
 				m_camera, folder.c_str(), fileName.c_str(), &raw, m_context.getPtr()),
 				"gp_camera_file_get_info");
@@ -1883,7 +1988,7 @@ namespace gphoto2pp
 			raw.file.mtime = update.modificationTime;
 		}
 		raw.file.fields = static_cast<gphoto2::CameraFileInfoFields>(fields);
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(gphoto2::gp_camera_file_set_info(
 			m_camera, folder.c_str(), fileName.c_str(), raw, m_context.getPtr()),
 			"gp_camera_file_set_info");
@@ -1891,7 +1996,7 @@ namespace gphoto2pp
 
 	void CameraWrapper::fileDelete(std::string const & folder, std::string const & fileName) const
 	{
-		std::lock_guard<std::mutex> lock{m_cameraIOMutex};
+		std::lock_guard<std::timed_mutex> lock{m_core->io};
 		gphoto2pp::checkResponse(gphoto2::gp_camera_file_delete(m_camera, folder.c_str(), fileName.c_str(), m_context.getPtr()),"gp_camera_file_delete");
 	}
 }
